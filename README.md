@@ -58,10 +58,10 @@ Administrators can set `<service>_stop_kill=No` to disable escalation, for examp
 exampled_stop_kill=No /usr/local/etc/rc.d/exampled onestop
 ```
 
-The default is `Yes`. Process-query errors do not mean "stopped": status returns
-4 (unknown), and start/stop fail without using an unverified PID.
-Restart propagates a failed stop without attempting start, and preserves a
-failed start's exit status.
+The default is `Yes`. Process-query errors do not mean "stopped": the internal
+status is 4 (unknown), and start/stop fail without using an unverified PID.
+FreeBSD rc.subr normalizes failed custom commands to exit status 1. Restart
+propagates a failed stop without attempting start and reports failed starts.
 
 ## Synopsis
 ```

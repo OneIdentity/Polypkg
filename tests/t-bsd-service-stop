@@ -28,6 +28,7 @@ run_rc_command () {
         restart|onerestart) _rc_prefix=one; exampled_restart ;;
         *) return 99 ;;
     esac
+    test "$?" -eq 0
 }
 EOF
 
@@ -166,13 +167,13 @@ run_case () (
         status-no-pidfile)
             action=status
             rm "$case_dir/pidfile"
-            expected=2 ;;
-        substring-pidfile) action=status; expected=3 ;;
-        status-query-failure|status-bad-regex) action=status; expected=4 ;;
+            expected=1 ;;
+        substring-pidfile) action=status; expected=1 ;;
+        status-query-failure|status-bad-regex) action=status; expected=1 ;;
         start-query-failure) action=start; expected=1 ;;
         restart) action=onerestart ;;
         restart-stuck|restart-query-failure) action=onerestart; expected=1 ;;
-        restart-start-failure) action=onerestart; expected=5 ;;
+        restart-start-failure) action=onerestart; expected=1 ;;
     esac
     case "$case_name" in
         delayed-exit) expected_waits=2 ;;
@@ -218,7 +219,8 @@ run_case () (
             test "`cat "$case_dir/signals"`" = "-TERM 101" || exit 1 ;;
     esac
     case "$case_name" in
-        status-*) test -f "$case_dir/pidfile" || test "$expected" -eq 2 || exit 1 ;;
+        status-no-pidfile) test ! -f "$case_dir/pidfile" || exit 1 ;;
+        status-*) test -f "$case_dir/pidfile" || exit 1 ;;
         substring-pidfile) test -f "$case_dir/pidfile" || exit 1 ;;
         restart) test -f "$case_dir/pidfile" || exit 1 ;;
         restart-start-failure) test ! -f "$case_dir/pidfile" || exit 1 ;;
