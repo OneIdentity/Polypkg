@@ -1,0 +1,230 @@
+#! /bin/sh
+
+desc FreeBSD rc scripts validate identities and report shutdown honestly
+
+. ./pp.back.bsd.svc
+cmd=/usr/local/sbin/exampled
+pidfile='$case_dir/pidfile'
+summary="Example service"
+pp_bsd_svc_process_regex='/usr/local/sbin/[.]*exampled'
+pp_bsd_svc_pre_command=/usr/sbin/daemon
+pp_bsd_svc_pre_command_args='-f ${exampled_pidfile:+"-P $exampled_pidfile"}'
+pp_bsd_service_make_init_info exampled "$TMPDIR/service.in"
+pp_bsd_service_make_init_set_vars exampled "$TMPDIR/service.in"
+pp_bsd_service_make_init_body exampled "$TMPDIR/service.in"
+sed -e 's|/etc/rc.subr|"$TMPDIR/rc.subr"|' \
+    -e 's|if kill -|if test_kill -|' \
+    "$TMPDIR/service.in" > "$TMPDIR/service"
+sh -n "$TMPDIR/service" || fail "invalid generated script"
+
+cat > "$TMPDIR/rc.subr" <<'EOF'
+load_rc_config () { :; }
+run_rc_command () {
+    case "$1" in
+        onestop|stop) exampled_stop ;;
+        status) exampled_status ;;
+        start) exampled_start ;;
+        *) return 99 ;;
+    esac
+}
+EOF
+
+ps () {
+    test "$*" = '-axww -o pid= -o lstart= -o args=' || return 99
+    queries=`cat "$case_dir/queries"`
+    queries=`expr "$queries" + 1`
+    echo "$queries" > "$case_dir/queries"
+    case "$case_name" in
+        query-failure|status-query-failure|start-query-failure) return 5 ;;
+        empty-inventory) return 0 ;;
+        invalid-inventory) echo invalid; return 0 ;;
+        recheck-failure)
+            test "$queries" -le 1 || return 5 ;;
+        exited-before-signal|changed-command)
+            if test "$queries" -gt 1; then
+                awk '$1 != 101' "$case_dir/processes"
+                if test "$case_name" = changed-command; then
+                    echo "101 $stamp /usr/local/sbin/exampled-helper"
+                fi
+                return 0
+            fi ;;
+        reused-pid)
+            if test "$queries" -gt 1; then
+                sed 's/15:00:00/15:00:01/' "$case_dir/processes"
+                return 0
+            fi ;;
+        replaced-before-kill|changed-before-kill)
+            waits=`cat "$case_dir/waits"`
+            if test "$waits" -ge 10; then
+                if test ! -f "$case_dir/last-poll"; then
+                    : > "$case_dir/last-poll"
+                elif test "$case_name" = replaced-before-kill; then
+                    sed 's/15:00:00/15:00:01/' "$case_dir/processes"
+                    return 0
+                else
+                    sed 's|/usr/local/sbin/.exampled$|/usr/local/sbin/exampled-helper|' \
+                        "$case_dir/processes"
+                    return 0
+                fi
+            fi ;;
+        late-arrival)
+            if test "$queries" -gt 2; then
+                cat "$case_dir/processes"
+                echo "301 $stamp /usr/local/sbin/.exampled"
+                return 0
+            fi ;;
+    esac
+    cat "$case_dir/processes"
+}
+
+test_kill () {
+    test "$#" -eq 2 || return 99
+    case "$1" in -TERM|-KILL) ;; *) return 99 ;; esac
+    echo "$*" >> "$case_dir/signals"
+    case "$2" in
+        101|201|301) ;;
+        *) echo "$*" > "$case_dir/unsafe"; return 99 ;;
+    esac
+    case "$case_name" in
+        signal-failure) return 5 ;;
+        stuck|term-only|delayed-exit|replaced-before-kill|changed-before-kill)
+            return 0 ;;
+        kill-needed)
+            test "$1" != -TERM || return 0 ;;
+        signal-race-exit)
+            awk -v pid="$2" '$1 != pid' "$case_dir/processes" > "$case_dir/new"
+            mv "$case_dir/new" "$case_dir/processes"
+            return 5 ;;
+    esac
+    awk -v pid="$2" '$1 != pid' "$case_dir/processes" > "$case_dir/new"
+    mv "$case_dir/new" "$case_dir/processes"
+}
+
+sleep () {
+    test "$*" = 1 || return 99
+    waits=`cat "$case_dir/waits"`
+    waits=`expr "$waits" + 1`
+    echo "$waits" > "$case_dir/waits"
+    if test "$case_name" = delayed-exit && test "$waits" -eq 2; then
+        awk '$1 != 101' "$case_dir/processes" > "$case_dir/new"
+        mv "$case_dir/new" "$case_dir/processes"
+    fi
+}
+
+run_case () (
+    case_name=$1
+    case_dir=$TMPDIR/$case_name
+    mkdir "$case_dir" || exit 1
+    echo 0 > "$case_dir/queries"
+    echo 0 > "$case_dir/waits"
+    : > "$case_dir/signals"
+    stamp='Thu Dec 3 15:00:00 2026'
+    printf '%s\n' "0 $stamp [kernel]" "1 $stamp /sbin/init" \
+        "901 $stamp /usr/local/bin/exampled" \
+        "902 $stamp /usr/local/sbin/.exampled-helper" \
+        "903 $stamp /usr/bin/tail -f /usr/local/sbin/exampled.log" \
+        "904 $stamp daemon: /usr/local/sbin/exampled[bad] (daemon)" \
+        "905 $stamp daemon: /usr/local/sbin/exampled-helper[101] (daemon)" \
+        > "$case_dir/processes"
+    case "$case_name" in
+        absent|stale-file-only) ;;
+        wrapper|default-pattern|basic-regex)
+            echo "101 $stamp /usr/local/sbin/exampled" >> "$case_dir/processes" ;;
+        supervisor)
+            echo "201 $stamp daemon: /usr/local/sbin/exampled[101] (daemon)" >> "$case_dir/processes"
+            echo "101 $stamp /usr/local/sbin/.exampled" >> "$case_dir/processes" ;;
+        *)
+            echo "101 $stamp /usr/local/sbin/.exampled" >> "$case_dir/processes" ;;
+    esac
+    case "$case_name" in
+        absent|no-pidfile) ;;
+        stale-pidfile|stale-file-only) echo 901 > "$case_dir/pidfile" ;;
+        substring-pidfile) echo 10 > "$case_dir/pidfile" ;;
+        invalid-pidfile) echo bad > "$case_dir/pidfile" ;;
+        supervisor) echo 201 > "$case_dir/pidfile" ;;
+        *) echo 101 > "$case_dir/pidfile" ;;
+    esac
+    action=onestop
+    expected=0
+    expected_waits=0
+    case "$case_name" in
+        query-failure|empty-inventory|invalid-inventory|recheck-failure|\
+        signal-failure|stuck|term-only|reused-pid|replaced-before-kill|\
+        late-arrival|invalid-policy|bad-regex)
+            expected=1 ;;
+        status-running) action=status ;;
+        status-no-pidfile)
+            action=status
+            rm "$case_dir/pidfile"
+            expected=2 ;;
+        substring-pidfile) action=status; expected=3 ;;
+        status-query-failure|status-bad-regex) action=status; expected=4 ;;
+        start-query-failure) action=start; expected=1 ;;
+    esac
+    case "$case_name" in
+        delayed-exit) expected_waits=2 ;;
+        kill-needed|term-only|changed-before-kill) expected_waits=10 ;;
+        stuck|reused-pid|replaced-before-kill|late-arrival) expected_waits=11 ;;
+    esac
+    (
+        unset exampled_stop_kill exampled_process_regex
+        case "$case_name" in
+            term-only) exampled_stop_kill=No ;;
+            invalid-policy) exampled_stop_kill=invalid ;;
+            bad-regex|status-bad-regex) exampled_process_regex='[' ;;
+            default-pattern) exampled_process_regex=/usr/local/sbin/exampled ;;
+            basic-regex)
+                exampled_process_regex='/usr/local/sbin/\(example\)d' ;;
+        esac
+        set -- "$action"
+        . "$TMPDIR/service"
+    ) > "$case_dir/output" 2>&1
+    status=$?
+    if test "$status" -ne "$expected"; then
+        cat "$case_dir/output" >&2
+        echo "$case_name: exit $status != $expected" >&2
+        exit 1
+    fi
+    test ! -f "$case_dir/unsafe" || exit 1
+    waits=`cat "$case_dir/waits"`
+    test "$waits" -eq "$expected_waits" || exit 1
+    case "$case_name" in
+        absent|stale-file-only|query-failure|empty-inventory|invalid-inventory|\
+        recheck-failure|exited-before-signal|changed-command|reused-pid|\
+        status-*|substring-pidfile|start-query-failure|invalid-policy|bad-regex)
+            test ! -s "$case_dir/signals" || exit 1 ;;
+        supervisor)
+            test "`cat "$case_dir/signals"`" = "-TERM 201
+-TERM 101" || exit 1 ;;
+        kill-needed|stuck)
+            test "`cat "$case_dir/signals"`" = "-TERM 101
+-KILL 101" || exit 1 ;;
+        *)
+            test "`cat "$case_dir/signals"`" = "-TERM 101" || exit 1 ;;
+    esac
+    case "$case_name" in
+        status-*) test -f "$case_dir/pidfile" || test "$expected" -eq 2 || exit 1 ;;
+        substring-pidfile) test -f "$case_dir/pidfile" || exit 1 ;;
+        *)
+            if test "$expected" -eq 0; then
+                test ! -f "$case_dir/pidfile" || exit 1
+            else
+                test -f "$case_dir/pidfile" || exit 1
+                grep 'FAIL' "$case_dir/output" >/dev/null || exit 1
+            fi ;;
+    esac
+    echo "PASS BSD service $case_name"
+)
+
+for case_name in absent stale-file-only running wrapper default-pattern \
+    basic-regex supervisor no-pidfile \
+    stale-pidfile invalid-pidfile delayed-exit kill-needed stuck term-only \
+    query-failure empty-inventory invalid-inventory recheck-failure \
+    exited-before-signal changed-command reused-pid replaced-before-kill \
+    changed-before-kill late-arrival signal-race-exit \
+    signal-failure invalid-policy bad-regex status-running status-no-pidfile \
+    substring-pidfile status-query-failure status-bad-regex start-query-failure
+do
+    run_case "$case_name" || fail "$case_name"
+done
+pass
