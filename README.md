@@ -60,6 +60,8 @@ exampled_stop_kill=No /usr/local/etc/rc.d/exampled onestop
 
 The default is `Yes`. Process-query errors do not mean "stopped": status returns
 4 (unknown), and start/stop fail without using an unverified PID.
+Restart propagates a failed stop without attempting start, and preserves a
+failed start's exit status.
 
 ## Synopsis
 ```

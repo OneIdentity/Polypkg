@@ -83,6 +83,7 @@ pp_bsd_service_make_init_set_vars() {
 	start_cmd="\${name}_start"
 	status_cmd="\${name}_status"
 	stop_cmd="\${name}_stop"
+	restart_cmd="\${name}_restart"
 
 	# Loads any variables set in /etc/rc.conf.d/\$name
 	load_rc_config \$name
@@ -277,6 +278,7 @@ EOF
 	        else
 	            pp_failure_msg "cannot start"
 	        fi
+	        return "$RETVAL"
 	    else
 	        if [ $DAEMON_RUNNING -eq 1 ]; then
 	            pp_success_msg "${name} appears to be running already"
@@ -310,6 +312,15 @@ EOF
 	    fi
 	    pp_failure_msg "cannot verify shutdown"
 	    return 1
+	}
+.
+
+	cat <<-. >>$out
+	${svc}_restart()
+	{
+	    # rc.subr's default restart discards the stop result.
+	    ( run_rc_command "\${_rc_prefix}stop" \$rc_extra_args ) || return \$?
+	    ( run_rc_command "\${_rc_prefix}start" \$rc_extra_args )
 	}
 .
 

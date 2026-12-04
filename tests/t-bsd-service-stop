@@ -14,6 +14,7 @@ pp_bsd_service_make_init_set_vars exampled "$TMPDIR/service.in"
 pp_bsd_service_make_init_body exampled "$TMPDIR/service.in"
 sed -e 's|/etc/rc.subr|"$TMPDIR/rc.subr"|' \
     -e 's|if kill -|if test_kill -|' \
+    -e 's|^pp_exec_cmd().*|pp_exec_cmd() { test_exec; }|' \
     "$TMPDIR/service.in" > "$TMPDIR/service"
 sh -n "$TMPDIR/service" || fail "invalid generated script"
 
@@ -23,7 +24,8 @@ run_rc_command () {
     case "$1" in
         onestop|stop) exampled_stop ;;
         status) exampled_status ;;
-        start) exampled_start ;;
+        start|onestart) exampled_start ;;
+        restart|onerestart) _rc_prefix=one; exampled_restart ;;
         *) return 99 ;;
     esac
 }
@@ -35,7 +37,8 @@ ps () {
     queries=`expr "$queries" + 1`
     echo "$queries" > "$case_dir/queries"
     case "$case_name" in
-        query-failure|status-query-failure|start-query-failure) return 5 ;;
+        query-failure|status-query-failure|start-query-failure|restart-query-failure)
+            return 5 ;;
         empty-inventory) return 0 ;;
         invalid-inventory) echo invalid; return 0 ;;
         recheck-failure)
@@ -87,7 +90,7 @@ test_kill () {
     esac
     case "$case_name" in
         signal-failure) return 5 ;;
-        stuck|term-only|delayed-exit|replaced-before-kill|changed-before-kill)
+        stuck|restart-stuck|term-only|delayed-exit|replaced-before-kill|changed-before-kill)
             return 0 ;;
         kill-needed)
             test "$1" != -TERM || return 0 ;;
@@ -109,6 +112,13 @@ sleep () {
         awk '$1 != 101' "$case_dir/processes" > "$case_dir/new"
         mv "$case_dir/new" "$case_dir/processes"
     fi
+}
+
+test_exec () {
+    : > "$case_dir/started"
+    test "$case_name" != restart-start-failure || return 5
+    echo "101 $stamp /usr/local/sbin/.exampled" >> "$case_dir/processes"
+    echo 101 > "$case_dir/pidfile"
 }
 
 run_case () (
@@ -160,11 +170,15 @@ run_case () (
         substring-pidfile) action=status; expected=3 ;;
         status-query-failure|status-bad-regex) action=status; expected=4 ;;
         start-query-failure) action=start; expected=1 ;;
+        restart) action=onerestart ;;
+        restart-stuck|restart-query-failure) action=onerestart; expected=1 ;;
+        restart-start-failure) action=onerestart; expected=5 ;;
     esac
     case "$case_name" in
         delayed-exit) expected_waits=2 ;;
         kill-needed|term-only|changed-before-kill) expected_waits=10 ;;
-        stuck|reused-pid|replaced-before-kill|late-arrival) expected_waits=11 ;;
+        stuck|restart-stuck|reused-pid|replaced-before-kill|late-arrival)
+            expected_waits=11 ;;
     esac
     (
         unset exampled_stop_kill exampled_process_regex
@@ -191,12 +205,13 @@ run_case () (
     case "$case_name" in
         absent|stale-file-only|query-failure|empty-inventory|invalid-inventory|\
         recheck-failure|exited-before-signal|changed-command|reused-pid|\
-        status-*|substring-pidfile|start-query-failure|invalid-policy|bad-regex)
+        status-*|substring-pidfile|start-query-failure|restart-query-failure|\
+        invalid-policy|bad-regex)
             test ! -s "$case_dir/signals" || exit 1 ;;
         supervisor)
             test "`cat "$case_dir/signals"`" = "-TERM 201
 -TERM 101" || exit 1 ;;
-        kill-needed|stuck)
+        kill-needed|stuck|restart-stuck)
             test "`cat "$case_dir/signals"`" = "-TERM 101
 -KILL 101" || exit 1 ;;
         *)
@@ -205,6 +220,8 @@ run_case () (
     case "$case_name" in
         status-*) test -f "$case_dir/pidfile" || test "$expected" -eq 2 || exit 1 ;;
         substring-pidfile) test -f "$case_dir/pidfile" || exit 1 ;;
+        restart) test -f "$case_dir/pidfile" || exit 1 ;;
+        restart-start-failure) test ! -f "$case_dir/pidfile" || exit 1 ;;
         *)
             if test "$expected" -eq 0; then
                 test ! -f "$case_dir/pidfile" || exit 1
@@ -212,6 +229,10 @@ run_case () (
                 test -f "$case_dir/pidfile" || exit 1
                 grep 'FAIL' "$case_dir/output" >/dev/null || exit 1
             fi ;;
+    esac
+    case "$case_name" in
+        restart|restart-start-failure) test -f "$case_dir/started" || exit 1 ;;
+        *) test ! -f "$case_dir/started" || exit 1 ;;
     esac
     echo "PASS BSD service $case_name"
 )
@@ -223,7 +244,8 @@ for case_name in absent stale-file-only running wrapper default-pattern \
     exited-before-signal changed-command reused-pid replaced-before-kill \
     changed-before-kill late-arrival signal-race-exit \
     signal-failure invalid-policy bad-regex status-running status-no-pidfile \
-    substring-pidfile status-query-failure status-bad-regex start-query-failure
+    substring-pidfile status-query-failure status-bad-regex start-query-failure \
+    restart restart-stuck restart-query-failure restart-start-failure
 do
     run_case "$case_name" || fail "$case_name"
 done
