@@ -63,6 +63,10 @@ pp_bsd_service_make_init_set_vars() {
     local run_post_command_without_pre_command="${svc_pre_command:+"$svc_command"}"
 	local run_post_command_with_args="${run_post_command_without_pre_command}${run_post_command_args:+" $run_post_command_args"}"
 	local run_command_args="${run_pre_command_args:+"$run_pre_command_args"}${run_post_command_with_args:+" $run_post_command_with_args"}"
+	# BSD sh consumes BRE closing-brace escapes inside parameter defaults.
+	local process_regex_default
+	process_regex_default=$(printf '%s\n' "${pp_bsd_svc_process_regex:-$cmd}" |
+	    sed "s/'/'\\\\''/g") || return 1
 
     # https://www.freebsd.org/cgi/man.cgi?query=rc.subr
 	cat <<-. >>$out
@@ -99,7 +103,9 @@ pp_bsd_service_make_init_set_vars() {
 
 	# A basic regular expression matching the complete executable path,
 	# not arguments. Also identifies daemon(8) supervisors of that executable.
-	: \${${svc}_process_regex:="${pp_bsd_svc_process_regex:-${cmd}}"}
+	if [ -z "\${${svc}_process_regex:-}" ]; then
+	    ${svc}_process_regex='$process_regex_default'
+	fi
 
 	# For additional information about the rc.subr see:
 	# https://www.freebsd.org/cgi/man.cgi?query=rc.subr

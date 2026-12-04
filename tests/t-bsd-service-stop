@@ -9,14 +9,21 @@ summary="Example service"
 pp_bsd_svc_process_regex='/usr/local/sbin/[.]*exampled'
 pp_bsd_svc_pre_command=/usr/sbin/daemon
 pp_bsd_svc_pre_command_args='-f ${exampled_pidfile:+"-P $exampled_pidfile"}'
-pp_bsd_service_make_init_info exampled "$TMPDIR/service.in"
-pp_bsd_service_make_init_set_vars exampled "$TMPDIR/service.in"
-pp_bsd_service_make_init_body exampled "$TMPDIR/service.in"
-sed -e 's|/etc/rc.subr|"$TMPDIR/rc.subr"|' \
-    -e 's|if kill -|if test_kill -|' \
-    -e 's|^pp_exec_cmd().*|pp_exec_cmd() { test_exec; }|' \
-    "$TMPDIR/service.in" > "$TMPDIR/service"
-sh -n "$TMPDIR/service" || fail "invalid generated script"
+make_test_service () {
+    pp_bsd_service_make_init_info exampled "$1.in"
+    pp_bsd_service_make_init_set_vars exampled "$1.in"
+    pp_bsd_service_make_init_body exampled "$1.in"
+    sed -e 's|/etc/rc.subr|"$TMPDIR/rc.subr"|' \
+        -e 's|if kill -|if test_kill -|' \
+        -e 's|^pp_exec_cmd().*|pp_exec_cmd() { test_exec; }|' \
+        "$1.in" > "$1"
+    sh -n "$1" || fail "invalid generated script"
+}
+make_test_service "$TMPDIR/service"
+pp_bsd_svc_process_regex='/usr/local/sbin/[.]\{0,1\}exampled'
+make_test_service "$TMPDIR/service-bre"
+pp_bsd_svc_process_regex="/usr/local/sbin/ex'ample"'\$d'
+make_test_service "$TMPDIR/service-literal"
 
 cat > "$TMPDIR/rc.subr" <<'EOF'
 load_rc_config () {
@@ -169,9 +176,14 @@ run_case () (
         supervisor|native-awk)
             echo "201 $stamp daemon: /usr/local/sbin/exampled[101] (daemon)" >> "$case_dir/processes"
             echo "101 $stamp /usr/local/sbin/.exampled" >> "$case_dir/processes" ;;
+        generated-literal)
+            echo "101 $stamp /usr/local/sbin/ex'ample\$d" >> "$case_dir/processes" ;;
         *)
             echo "101 $stamp /usr/local/sbin/.exampled" >> "$case_dir/processes" ;;
     esac
+    if test "$case_name" = generated-bre; then
+        echo "906 $stamp /usr/local/sbin/..exampled" >> "$case_dir/processes"
+    fi
     case "$case_name" in
         absent|no-pidfile) ;;
         stale-pidfile|stale-file-only) echo 901 > "$case_dir/pidfile" ;;
@@ -219,7 +231,11 @@ run_case () (
                 exampled_process_regex='/usr/local/sbin/\(example\)d' ;;
         esac
         set -- "$action"
-        . "$TMPDIR/service"
+        case "$case_name" in
+            generated-bre) . "$TMPDIR/service-bre" ;;
+            generated-literal) . "$TMPDIR/service-literal" ;;
+            *) . "$TMPDIR/service" ;;
+        esac
     ) > "$case_dir/output" 2>&1
     status=$?
     if test "$status" -ne "$expected"; then
@@ -267,7 +283,7 @@ run_case () (
 )
 
 for case_name in absent stale-file-only running wrapper default-pattern \
-    basic-regex supervisor native-awk no-pidfile \
+    basic-regex generated-bre generated-literal supervisor native-awk no-pidfile \
     stale-pidfile invalid-pidfile delayed-exit kill-needed stuck term-only \
     term-only-config-yes config-term-only \
     query-failure empty-inventory invalid-inventory recheck-failure \

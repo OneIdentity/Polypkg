@@ -43,7 +43,7 @@ basic regular expression (`<service>_process_regex`), not arbitrary command-line
 arguments. They also recognize matching `daemon(8)` supervisor titles. Patterns
 which relied on command-line arguments must be changed to match executable
 paths; a wrapper and its hidden binary can use a pattern such as
-`/usr/local/sbin/[.]*exampled`.
+`/usr/local/sbin/[.]\{0,1\}exampled`.
 
 PID files describe service status but do not authorize signaling a process.
 Before each signal, the script rechecks the selected PID, start time and command.
