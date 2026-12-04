@@ -85,6 +85,9 @@ pp_bsd_service_make_init_set_vars() {
 	stop_cmd="\${name}_stop"
 	restart_cmd="\${name}_restart"
 
+	# Preserve an explicit per-invocation shutdown policy across rc.conf.
+	pp_stop_kill_override="\${${svc}_stop_kill-}"
+
 	# Loads any variables set in /etc/rc.conf.d/\$name
 	load_rc_config \$name
 
@@ -107,7 +110,7 @@ pp_bsd_service_make_init_set_vars() {
 	command="\$${svc}_cmd"
 	command_args="\$${svc}_args"
 	process_regex="\$${svc}_process_regex"
-	stop_kill="\$${svc}_stop_kill"
+	stop_kill="\${pp_stop_kill_override:-\$${svc}_stop_kill}"
 
 .
 

@@ -62,6 +62,7 @@ The default is `Yes`. Process-query errors do not mean "stopped": the internal
 status is 4 (unknown), and start/stop fail without using an unverified PID.
 FreeBSD rc.subr normalizes failed custom commands to exit status 1. Restart
 propagates a failed stop without attempting start and reports failed starts.
+For this setting, a nonempty per-invocation value takes precedence over rc.conf.
 
 ## Synopsis
 ```
