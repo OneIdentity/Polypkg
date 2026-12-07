@@ -36,6 +36,30 @@ package's deinstall script during an upgrade, this protection applies when
 upgrading **from** a package generated with the fix. It cannot prevent an
 older installed script from deleting configuration.
 
+## FreeBSD service shutdown
+
+Generated rc scripts select complete executable paths using the configured
+basic regular expression (`<service>_process_regex`), not arbitrary command-line
+arguments. They also recognize matching `daemon(8)` supervisor titles. Patterns
+which relied on command-line arguments must be changed to match executable
+paths; a wrapper and its hidden binary can use a pattern such as
+`/usr/local/sbin/[.]\{0,1\}exampled`.
+
+PID files describe service status but do not authorize signaling a process.
+Before each signal, the script rechecks the selected PID, start time and command.
+It sends TERM, waits up to ten seconds, then retains the existing KILL escalation
+only for surviving original identities. A replacement process is not added to
+that signal set. Stop reports failure if shutdown cannot be verified and keeps
+the PID file while the service may still be running.
+
+Administrators can set `<service>_stop_kill="No"` in rc.conf to disable
+escalation. The generated rc script otherwise defaults to `Yes`.
+
+Process-query errors do not mean "stopped": the internal status is 4
+(unknown), and start/stop fail without using an unverified PID. FreeBSD
+rc.subr normalizes failed custom commands to exit status 1. Restart propagates
+a failed stop without attempting start and reports failed starts.
+
 ## Synopsis
 ```
 usage: pp [options] [input.pp]
