@@ -63,6 +63,10 @@ pp_bsd_service_make_init_set_vars() {
     local run_post_command_without_pre_command="${svc_pre_command:+"$svc_command"}"
 	local run_post_command_with_args="${run_post_command_without_pre_command}${run_post_command_args:+" $run_post_command_args"}"
 	local run_command_args="${run_pre_command_args:+"$run_pre_command_args"}${run_post_command_with_args:+" $run_post_command_with_args"}"
+	# BSD sh consumes BRE closing-brace escapes inside parameter defaults.
+	local process_regex_default
+	process_regex_default=$(printf '%s\n' "${pp_bsd_svc_process_regex:-$cmd}" |
+	    sed "s/'/'\\\\''/g") || return 1
 
     # https://www.freebsd.org/cgi/man.cgi?query=rc.subr
 	cat <<-. >>$out
@@ -73,6 +77,7 @@ pp_bsd_service_make_init_set_vars() {
 	# 1: Running normally
 	# 2: Running, but no PID file.
 	# 3: Running, but PID file doesn't match running processes.
+	# 4: Process inventory unavailable.
 	# If the PID file is found but no process, the file is removed and 0 is returned.
 	DAEMON_RUNNING=0
 
@@ -82,6 +87,7 @@ pp_bsd_service_make_init_set_vars() {
 	start_cmd="\${name}_start"
 	status_cmd="\${name}_status"
 	stop_cmd="\${name}_stop"
+	restart_cmd="\${name}_restart"
 
 	# Loads any variables set in /etc/rc.conf.d/\$name
 	load_rc_config \$name
@@ -90,12 +96,13 @@ pp_bsd_service_make_init_set_vars() {
 	: \${${svc}_pidfile:="${pidfile:-/var/run/\${name\}.pid}"}
 	: \${${svc}_args:="$run_command_args"}
 	: \${${svc}_cmd:="$run_command"}
+	: \${${svc}_stop_kill:="Yes"}
 
-	# Regex used in the pp_check_daemon_running ps check to find our running processe(s)
-	# If it's set in /etc/rc.conf.d/\$name this will be used first
-	# then check if pp_bsd_svc_process_regex is set, finally set to the \${name}_cmd
-	# When set to \${name}_cmd pp_check_daemon_running will only find the parent process pid
-	: \${${svc}_process_regex:="${pp_bsd_svc_process_regex:-${cmd}}"}
+	# A basic regular expression matching the complete executable path,
+	# not arguments. Also identifies daemon(8) supervisors of that executable.
+	if [ -z "\${${svc}_process_regex:-}" ]; then
+	    ${svc}_process_regex='$process_regex_default'
+	fi
 
 	# For additional information about the rc.subr see:
 	# https://www.freebsd.org/cgi/man.cgi?query=rc.subr
@@ -105,6 +112,8 @@ pp_bsd_service_make_init_set_vars() {
 
 	command="\$${svc}_cmd"
 	command_args="\$${svc}_args"
+	process_regex="\$${svc}_process_regex"
+	stop_kill="\$${svc}_stop_kill"
 
 .
 
@@ -124,77 +133,135 @@ pp_bsd_service_make_init_body() {
 	#-- prints a status message
 	pp_msg () { echo -n "$*: "; }
 
-	# Kills process $1.
-	# First a sigterm, then wait up to 10 seconds
-	# before issuing a sig kill.
-	pp_signal () {
-	    # Kill the processes the nice way first
-	    if [ -z "$1" ]; then
-	        # No pid file. Use the list from pp_check_daemon_running
-	        kill $PROCESSES 2>/dev/null
-	    else
-	        kill $1 2>/dev/null
-	    fi
-	    count=1
+	pp_process_identities () {
+	    pp_inventory=`LC_ALL=C ps -axww -o pid= -o lstart= -o args=` ||
+	        return 1
+	    pp_candidates=`printf '%s\n' "$pp_inventory" | awk '
+	        NF {
+	            entries++
+	            if ($1 !~ /^[0-9]+$/ || NF < 7) invalid = 1
+	            if ($1 !~ /^[1-9][0-9]*$/) next
+	            target = $7
+	            if ($7 == "daemon:" && NF == 9 && $9 == "(daemon)") {
+	                target = $8
+	                sub(/\[[1-9][0-9]*\]$/, "", target)
+	            }
+	            $1 = $1
+	            print target "\t" $0
+	        }
+	        END { if (entries == 0 || invalid) exit 1 }
+	    '` || return 1
+	    pp_paths=`printf '%s\n' "$pp_candidates" | cut -f1 |
+	        grep -x -- "$process_regex"`
+	    case "$?" in
+	        0) ;;
+	        1) return 0 ;;
+	        *) return 1 ;;
+	    esac
+	    # One-field path records avoid native awk's multiline -v restriction.
+	    {
+	        printf '%s\n' "$pp_paths"
+	        printf '%s\n' "$pp_candidates"
+	    } | awk -F '\t' '
+	        NF == 1 { selected[$1] = 1; next }
+	        $1 in selected { print $2 }
+	    '
+	}
 
-	    #Check to make sure the processes died, if not kill them the hard way
-	    while [ $count -le 10 ]; do
-	        sleep 1
-	        pp_check_daemon_running
-	        if [ $DAEMON_RUNNING -eq 0 ]; then
-	            break;
-	        fi
-	        if [ $count -eq 1 ]; then
-	            # We tried killing the pid associated to the pidfile, now try the ones we found from pp_check_daemon_running
-	            kill $PROCESSES 2>/dev/null
-	        fi
-	        count=`expr $count + 1`
+	# Return 2 for an inventory error, rather than treating it as process exit.
+	pp_identity_present () {
+	    pp_current=`pp_process_identities` || return 2
+	    printf '%s\n' "$pp_current" | grep -Fx -- "$1" >/dev/null
+	}
+
+	pp_signal_identities () {
+	    pp_signal_name=$1
+	    pp_signal_failed=0
+	    while IFS= read -r pp_identity; do
+	        [ -n "$pp_identity" ] || continue
+	        pp_identity_present "$pp_identity"
+	        case "$?" in
+	            0)
+	                pp_pid=${pp_identity%% *}
+	                if kill -"$pp_signal_name" "$pp_pid" 2>/dev/null; then
+	                    :
+	                else
+	                    pp_identity_present "$pp_identity"
+	                    case "$?" in
+	                        0) pp_signal_failed=1 ;;
+	                        1) ;;
+	                        *) return 1 ;;
+	                    esac
+	                fi
+	                ;;
+	            1) ;;
+	            *) return 1 ;;
+	        esac
+	    done <<EOF
+$2
+EOF
+	    [ "$pp_signal_failed" -eq 0 ]
+	}
+
+	pp_signal () {
+	    case "$stop_kill" in
+	        [Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|1) pp_escalate=yes ;;
+	        [Nn][Oo]|[Ff][Aa][Ll][Ss][Ee]|0) pp_escalate=no ;;
+	        *) return 1 ;;
+	    esac
+	    pp_initial=$PROCESS_IDENTITIES
+	    pp_signal_identities TERM "$pp_initial" || return 1
+	    pp_wait=0
+	    while :; do
+	        pp_check_daemon_running || return 1
+	        [ "$DAEMON_RUNNING" -ne 0 ] || return 0
+	        [ "$pp_wait" -lt 10 ] || break
+	        sleep 1 || return 1
+	        pp_wait=`expr "$pp_wait" + 1`
 	    done
-	    # Check one more time to make sure we got them all
-	    if [ $DAEMON_RUNNING -ne 0 ]; then
-	       # These guys don't want to go down the nice way, now just kill them
-	       kill -9 $PROCESSES 2>/dev/null
-	    fi
-	    # make sure to remove the pidfile
-	    rm -f $pidfile
+	    [ "$pp_escalate" = yes ] || return 1
+	    # Never escalate against a replacement process or a stale pidfile.
+	    pp_signal_identities KILL "$pp_initial" || return 1
+	    pp_check_daemon_running || return 1
+	    [ "$DAEMON_RUNNING" -ne 0 ] || return 0
+	    sleep 1 || return 1
+	    pp_check_daemon_running || return 1
+	    [ "$DAEMON_RUNNING" -eq 0 ]
 	}
 
 	# Check to see if the daemon process is running
-	# Sets the PROCESSES global variable with all pids that match
-	# ${name}_process_regex 
+	# Sets PROCESSES and PROCESS_IDENTITIES for executable-path matches.
 	# Sets global variable DAEMON_RUNNING to one of the following:
 	# 0: Not Running
 	# 1: Running normally
 	# 2: Running, but no PID file
 	# 3: Running, but PID file doesn't match running processes.
+	# 4: Process inventory unavailable.
 	# 
 	pp_check_daemon_running()
 	{
-		DAEMON_RUNNING=0
-.
-	cat<<-. >>$out
-
-		PROCESSES="\`eval ps -axo pid,args | grep "\${${svc}_process_regex}" | grep -v grep | awk '{print \$1}'\`"
-
-.
-	cat<<-'.' >>$out
-    if [ -f $pidfile ]; then
-        if [ ! -z "$PROCESSES" ]; then
-            PARENT_PID=`cat $pidfile 2>/dev/null`
-            PPROCESS=`echo $PROCESSES | grep "${PARENT_PID:-"NOPID"}"`
-            if [ $? -eq 0 ]; then
-                DAEMON_RUNNING=1
-            else
-                DAEMON_RUNNING=3
-            fi
-        else
-            rm -r $pidfile
-        fi
-    else
-        if [ ! -z "$PROCESSES" ]; then
-            DAEMON_RUNNING=2
-        fi
-    fi
+	    DAEMON_RUNNING=4
+	    PROCESS_IDENTITIES=`pp_process_identities` || return 1
+	    PROCESSES=`printf '%s\n' "$PROCESS_IDENTITIES" | awk 'NF { print $1 }'`
+	    PARENT_PID=
+	    if [ -z "$PROCESSES" ]; then
+	        if [ -f "$pidfile" ]; then rm -f -- "$pidfile" || return 1; fi
+	        DAEMON_RUNNING=0
+	    elif [ -f "$pidfile" ]; then
+	        PARENT_PID=`cat "$pidfile" 2>/dev/null`
+	        DAEMON_RUNNING=3
+	        case "$PARENT_PID" in
+	            ''|*[!0-9]*) ;;
+	            *)
+	                if printf '%s\n' "$PROCESSES" | grep -Fx -- "$PARENT_PID" >/dev/null; then
+	                    DAEMON_RUNNING=1
+	                fi
+	                ;;
+	        esac
+	    else
+	        DAEMON_RUNNING=2
+	    fi
+	    return 0
 	}
 .
 	cat <<-. >>$out
@@ -205,7 +272,10 @@ pp_bsd_service_make_init_body() {
 	cat <<-'.' >>$out
 	{
 	    pp_msg "Starting ${desc}"
-	    pp_check_daemon_running
+	    if ! pp_check_daemon_running; then
+	        pp_failure_msg "cannot inspect processes"
+	        return 1
+	    fi
 
 	    if [ $DAEMON_RUNNING -eq 0 ]; then
 	        pp_exec_cmd
@@ -215,6 +285,7 @@ pp_bsd_service_make_init_body() {
 	        else
 	            pp_failure_msg "cannot start"
 	        fi
+	        return "$RETVAL"
 	    else
 	        if [ $DAEMON_RUNNING -eq 1 ]; then
 	            pp_success_msg "${name} appears to be running already"
@@ -234,28 +305,29 @@ pp_bsd_service_make_init_body() {
 	cat <<-'.' >>$out
 	{
 	    pp_msg "Stopping ${desc}"
-	    pp_check_daemon_running
-
-	    if [ $DAEMON_RUNNING -ne 0 ]; then
-	        pp_signal `cat $pidfile 2>/dev/null`
-	        if [ -n "$pidfile" ]; then
-	            loop_cnt=1
-	            while [ -e ${pidfile} ]; do
-	                sleep 1
-	                loop_cnt=`expr $loop_cnt + 1`
-	                if [ $loop_cnt -eq 10 ]; then
-	                    break
-	                fi
-	            done
-	        fi
-	        rm -f $pidfile
-
-	        pp_success_msg
-	    else
-	        pp_failure_msg
-	        echo -n "$desc does not appear to be running."
-	        echo
+	    if ! pp_check_daemon_running; then
+	        pp_failure_msg "cannot inspect processes"
+	        return 1
 	    fi
+	    if [ "$DAEMON_RUNNING" -eq 0 ]; then
+	        pp_success_msg "already stopped"
+	        return 0
+	    fi
+	    if pp_signal; then
+	        pp_success_msg
+	        return 0
+	    fi
+	    pp_failure_msg "cannot verify shutdown"
+	    return 1
+	}
+.
+
+	cat <<-. >>$out
+	${svc}_restart()
+	{
+	    # rc.subr's default restart discards the stop result.
+	    ( run_rc_command "\${_rc_prefix}stop" \$rc_extra_args ) || return \$?
+	    ( run_rc_command "\${_rc_prefix}start" \$rc_extra_args )
 	}
 .
 
@@ -266,13 +338,17 @@ pp_bsd_service_make_init_body() {
 	# 1=Not running
 	# 2=Running without pidfile
 	# 3=Running with pid that doesn't match pidfile
+	# 4=Process inventory unavailable
 	${svc}_status()
 .
 	
 	cat <<-'.' >>$out
 	{
 	    pp_msg "Checking ${desc}"
-	    pp_check_daemon_running
+	    if ! pp_check_daemon_running; then
+	        pp_failure_msg "cannot inspect processes"
+	        return 4
+	    fi
 	    if [ $DAEMON_RUNNING -eq 1 ]; then
 	        pp_success_msg "PID $PARENT_PID: running"
 	        return 0
