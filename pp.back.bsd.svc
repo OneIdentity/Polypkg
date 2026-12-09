@@ -65,8 +65,8 @@ pp_bsd_service_make_init_set_vars() {
 	local run_command_args="${run_pre_command_args:+"$run_pre_command_args"}${run_post_command_with_args:+" $run_post_command_with_args"}"
 	# BSD sh consumes BRE closing-brace escapes inside parameter defaults.
 	local process_regex_default
-	process_regex_default=$(printf '%s\n' "${pp_bsd_svc_process_regex:-$cmd}" |
-	    sed "s/'/'\\\\''/g") || return 1
+	process_regex_default=`printf '%s\n' "${pp_bsd_svc_process_regex:-$cmd}" |
+	    sed "s/'/'\\\\\\\\''/g"` || return 1
 
     # https://www.freebsd.org/cgi/man.cgi?query=rc.subr
 	cat <<-. >>$out
